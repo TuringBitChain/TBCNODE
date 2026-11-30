@@ -6,6 +6,7 @@
 #include "chain.h"
 #include "config.h"
 #include "consensus/validation.h"
+#include "fs.h"
 #include "streams.h"
 #include "test/test_bitcoin.h"
 #include "txdb.h"
@@ -98,6 +99,52 @@ RawBlockFileInfo LegacyFileInfoMissingUndoSize() {
              0x83, 0xe9, 0xa6, 0xca, 0x5a, 0x85, 0xd6, 0xea, 0x9d, 0x79}};
 }
 
+// Preserve both -datadir entries across fixtures that create their own directory.
+struct PreserveFixtureDataDir : private ArgsManager {
+    void exchangeDataDir() {
+        {
+            LOCK(gArgs.*&PreserveFixtureDataDir::cs_args);
+            const auto exchangeKey = [](auto& active, auto& saved) {
+                auto previous = active.extract("-datadir");
+                active.insert(saved.extract("-datadir"));
+                saved.insert(std::move(previous));
+            };
+            exchangeKey(gArgs.*&PreserveFixtureDataDir::mapArgs, mapArgs);
+            exchangeKey(gArgs.*&PreserveFixtureDataDir::mapMultiArgs, mapMultiArgs);
+        }
+        ClearDatadirCache();
+    }
+
+    PreserveFixtureDataDir() { exchangeDataDir(); }
+    ~PreserveFixtureDataDir() { exchangeDataDir(); }
+};
+
+struct BlockIndexTestingSetup : PreserveFixtureDataDir, TestingSetup {};
+
+CDiskBlockPos UnloadVerifiedGenesisIndex(const Config& config) {
+    BOOST_REQUIRE(!fReindex);
+    BOOST_REQUIRE(chainActive.Genesis() != nullptr);
+    const uint256 genesis = chainActive.Genesis()->GetBlockHash();
+    CValidationState state;
+    BOOST_REQUIRE(FlushStateToDisk(config.GetChainParams(), state, FLUSH_STATE_ALWAYS));
+
+    CDiskBlockIndex index;
+    BOOST_REQUIRE(pblocktree->Read(std::make_pair('b', genesis), index));
+    BOOST_REQUIRE(index.GetBlockHash() == genesis);
+    const CDiskBlockPos pos = index.GetBlockPos();
+    BOOST_REQUIRE(!pos.IsNull());
+    int lastFile = -1;
+    BOOST_REQUIRE(pblocktree->ReadLastBlockFile(lastFile));
+    BOOST_REQUIRE_EQUAL(lastFile, pos.nFile);
+    CBlockFileInfo info;
+    BOOST_REQUIRE(pblocktree->ReadBlockFileInfo(pos.nFile, info));
+    BOOST_REQUIRE(info.nBlocks > 0 && info.nSize > pos.nPos);
+    BOOST_REQUIRE(fs::is_regular_file(GetBlockPosFilename(pos, "blk")));
+
+    UnloadBlockIndex();
+    return pos;
+}
+
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(undo_file_position_tests, BasicTestingSetup)
@@ -188,7 +235,10 @@ BOOST_AUTO_TEST_CASE(file_info_extended_size_round_trip) {
 }
 
 BOOST_AUTO_TEST_CASE(sparse_file_seek_tell_and_old_prefix) {
-    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), &std::fclose);
+    PreserveFixtureDataDir preserveArgs;
+    IsolatedDataDir isolation;
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(
+        fsbridge::fopen(isolation.path / "sparse-undo.dat", "wb+"), &std::fclose);
     BOOST_REQUIRE(file.get() != nullptr);
 #ifdef WIN32
     // Avoid allocating a physical 4 GiB file when extending it on Windows.
@@ -290,6 +340,43 @@ BOOST_AUTO_TEST_CASE(file_info_rejects_legacy_missing_undo_size) {
                                   preserved.bytes.begin(), preserved.bytes.end());
 }
 
+BOOST_FIXTURE_TEST_CASE(load_block_index_reports_invalid_file_metadata, BlockIndexTestingSetup) {
+    const auto pos = UnloadVerifiedGenesisIndex(testConfig);
+    const auto legacy = LegacyFileInfoMissingUndoSize();
+    // Exercise look-ahead first, leaving the valid main-range entry intact.
+    for (int file : {pos.nFile + 1, pos.nFile}) {
+        BOOST_TEST_CONTEXT("invalid file " << file) {
+            const auto key = std::make_pair('f', file);
+            BOOST_REQUIRE(pblocktree->Write(key, legacy));
+            BOOST_CHECK(LoadBlockIndex(testConfig.GetChainParams()) ==
+                        BlockIndexLoadResult::InvalidBlockFileMetadata);
+            RawBlockFileInfo retained;
+            BOOST_REQUIRE(pblocktree->Read(key, retained));
+            BOOST_CHECK_EQUAL_COLLECTIONS(legacy.bytes.begin(), legacy.bytes.end(),
+                                          retained.bytes.begin(), retained.bytes.end());
+            if (file != pos.nFile) {
+                BOOST_REQUIRE(pblocktree->Erase(key));
+                UnloadBlockIndex();
+            }
+        }
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(load_block_index_accepts_valid_file_metadata, BlockIndexTestingSetup) {
+    const auto pos = UnloadVerifiedGenesisIndex(testConfig);
+    BOOST_REQUIRE(LoadBlockIndex(testConfig.GetChainParams()) == BlockIndexLoadResult::Ok);
+    BOOST_CHECK(pBlockFileInfoStore->GetBlockFileInfo(pos.nFile)->nSize > pos.nPos);
+}
+
+BOOST_FIXTURE_TEST_CASE(load_block_index_keeps_unrelated_failure_generic, BlockIndexTestingSetup) {
+    const auto pos = UnloadVerifiedGenesisIndex(testConfig);
+    const auto path = GetBlockPosFilename(pos, "blk");
+    const auto moved = path.parent_path() / "held-block-file.dat";
+    fs::rename(path, moved);
+    BOOST_CHECK(LoadBlockIndex(testConfig.GetChainParams()) == BlockIndexLoadResult::LoadFailed);
+    fs::rename(moved, path);
+}
+
 BOOST_AUTO_TEST_CASE(file_info_load_failure_keeps_previous_state) {
     IsolatedDataDir isolation;
     // Reject an early record, the requested last record, and a look-ahead
@@ -389,6 +476,41 @@ BOOST_AUTO_TEST_CASE(file_info_loads_legacy_size_records) {
         BOOST_REQUIRE(store.LoadBlockFileInfo(0, db));
         BOOST_CHECK_EQUAL(store.GetBlockFileInfo(0)->nUndoSize, sizes[i]);
         BOOST_CHECK_EQUAL(store.GetBlockFileInfo(0)->nSize, 1001U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(undo_record_size_header_boundary) {
+    const uint64_t threshold = std::numeric_limits<uint32_t>::max();
+    const std::array<std::pair<uint64_t, uint64_t>, 5> cases{{
+        {0, 40},
+        {1, 41},
+        {threshold - 1, 4'294'967'334ULL},
+        {threshold,     4'294'967'343ULL},
+        {threshold + 1, 4'294'967'344ULL},
+    }};
+    for (const auto& [payloadSize, expectedSize] : cases) {
+        BOOST_TEST_CONTEXT("payloadSize=" << payloadSize) {
+            uint64_t recordSize{0};
+            BOOST_REQUIRE(GetUndoRecordSize(payloadSize, recordSize));
+            BOOST_CHECK_EQUAL(recordSize, expectedSize);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(undo_record_size_range) {
+    uint64_t recordSize{0};
+    BOOST_REQUIRE(GetUndoRecordSize(MAX_DISK_FILE_OFFSET - 48, recordSize));
+    BOOST_CHECK_EQUAL(recordSize, MAX_DISK_FILE_OFFSET);
+
+    const uint64_t maxSize = std::numeric_limits<uint64_t>::max();
+    for (const uint64_t payloadSize : {MAX_DISK_FILE_OFFSET - 47, MAX_DISK_FILE_OFFSET,
+                                       maxSize - 47, maxSize}) {
+        BOOST_TEST_CONTEXT("payloadSize=" << payloadSize) {
+            constexpr uint64_t sentinel{123};
+            recordSize = sentinel;
+            BOOST_CHECK(!GetUndoRecordSize(payloadSize, recordSize));
+            BOOST_CHECK_EQUAL(recordSize, sentinel);
+        }
     }
 }
 

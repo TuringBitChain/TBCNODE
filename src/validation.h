@@ -462,6 +462,9 @@ bool ProcessNewBlockHeaders(const Config &config,
  */
 unsigned int GetBlockFileBlockHeaderSize(uint64_t nBlockSize);
 
+/** Return the full undo record size, leaving recordSize unchanged on failure. */
+bool GetUndoRecordSize(uint64_t payloadSize, uint64_t& recordSize);
+
 /**
  * Check whether enough disk space is available for an incoming block.
  */
@@ -486,10 +489,12 @@ void ReindexAllBlockFiles(const Config &config, CBlockTreeDB *pblocktree, bool& 
  */
 bool InitBlockIndex(const Config &config);
 
+enum class BlockIndexLoadResult { Ok, LoadFailed, InvalidBlockFileMetadata };
+
 /**
  * Load the block tree and coins database from disk.
  */
-bool LoadBlockIndex(const CChainParams &chainparams);
+BlockIndexLoadResult LoadBlockIndex(const CChainParams& chainparams);
 
 /**
  * Update the chain tip based on database information.

@@ -2826,6 +2826,16 @@ unsigned int GetBlockFileBlockHeaderSize(uint64_t nBlockSize)
     }
 }
 
+bool GetUndoRecordSize(uint64_t payloadSize, uint64_t& recordSize) {
+    const uint64_t overhead = static_cast<uint64_t>(GetBlockFileBlockHeaderSize(payloadSize)) +
+                              CHash256::OUTPUT_SIZE;
+    if (payloadSize > MAX_DISK_FILE_OFFSET - overhead) {
+        return false;
+    }
+    recordSize = payloadSize + overhead;
+    return true;
+}
+
 /** 
  * Write index header. If size larger thant 32 bit max than write 32 bit max and 64 bit size.
  * 32 bit max (0xFFFFFFFF) indicates that there is 64 bit size value following.
@@ -4456,11 +4466,14 @@ static bool ConnectBlock(
     if (pindex->GetUndoPos().IsNull() ||
         !pindex->IsValid(BlockValidity::SCRIPTS)) {
         if (pindex->GetUndoPos().IsNull()) {
+            const uint64_t payloadSize = ::GetSerializeSize(blockundo, SER_DISK, CLIENT_VERSION);
+            uint64_t recordSize;
+            if (!GetUndoRecordSize(payloadSize, recordSize)) {
+                return state.Error("undo record size out of range");
+            }
             CDiskBlockPos _pos;
             if (!pBlockFileInfoStore->FindUndoPos(
-                    state, pindex->nFile, _pos,
-                    ::GetSerializeSize(blockundo, SER_DISK, CLIENT_VERSION) +
-                        40, fCheckForPruning)) {
+                    state, pindex->nFile, _pos, recordSize, fCheckForPruning)) {
                 return error("ConnectBlock(): FindUndoPos failed");
             }
             if (!UndoWriteToDisk(blockundo, _pos, pindex->pprev->GetBlockHash(),
@@ -6916,9 +6929,9 @@ CBlockIndex *InsertBlockIndex(uint256 hash) {
 }
 
 
-static bool LoadBlockIndexDB(const CChainParams &chainparams) {
+static BlockIndexLoadResult LoadBlockIndexDB(const CChainParams& chainparams) {
     if (!pblocktree->LoadBlockIndexGuts(InsertBlockIndex)) {
-        return false;
+        return BlockIndexLoadResult::LoadFailed;
     }
 
     boost::this_thread::interruption_point();
@@ -6982,7 +6995,7 @@ static bool LoadBlockIndexDB(const CChainParams &chainparams) {
     int nLastBlockFileLocal = 0;
     pblocktree->ReadLastBlockFile(nLastBlockFileLocal);
     if (!pBlockFileInfoStore->LoadBlockFileInfo(nLastBlockFileLocal, *pblocktree)) {
-        return false;
+        return BlockIndexLoadResult::InvalidBlockFileMetadata;
     }
 
     // Check presence of blk files
@@ -6998,7 +7011,7 @@ static bool LoadBlockIndexDB(const CChainParams &chainparams) {
         CDiskBlockPos pos(i, 0);
         if (CAutoFile(CDiskFiles::OpenBlockFile(pos, true), SER_DISK, CLIENT_VERSION)
                 .IsNull()) {
-            return false;
+            return BlockIndexLoadResult::LoadFailed;
         }
     }
 
@@ -7019,7 +7032,7 @@ static bool LoadBlockIndexDB(const CChainParams &chainparams) {
     LogPrintf("%s: transaction index %s\n", __func__,
               fTxIndex ? "enabled" : "disabled");
 
-    return true;
+    return BlockIndexLoadResult::Ok;
 }
 
 void LoadChainTip(const CChainParams &chainparams) {
@@ -7421,12 +7434,12 @@ void UnloadBlockIndex() {
     fHavePruned = false;
 }
 
-bool LoadBlockIndex(const CChainParams &chainparams) {
+BlockIndexLoadResult LoadBlockIndex(const CChainParams& chainparams) {
     // Load block index from databases
-    if (!fReindex && !LoadBlockIndexDB(chainparams)) {
-        return false;
+    if (fReindex) {
+        return BlockIndexLoadResult::Ok;
     }
-    return true;
+    return LoadBlockIndexDB(chainparams);
 }
 
 bool InitBlockIndex(const Config &config) {
