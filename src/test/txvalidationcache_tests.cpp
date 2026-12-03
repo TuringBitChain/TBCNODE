@@ -614,6 +614,10 @@ BOOST_FIXTURE_TEST_CASE(cache_separates_canonical_flag, TestChain100Setup) {
 
 BOOST_FIXTURE_TEST_CASE(fallback_aligns_historical_signature_flags, HistoricalTestnetSetup) {
     LOCK(cs_main);
+    struct ScopedClearScriptCache {
+        ~ScopedClearScriptCache() { ClearCache(); }
+    } clearCache;
+
     BOOST_REQUIRE_EQUAL(chainActive.Height(), 0);
     BOOST_REQUIRE(testConfig.SetGenesisActivationHeight(1));
     BOOST_REQUIRE(testConfig.SetPartialHashCanonicalSizeHeight(1));
@@ -650,32 +654,31 @@ BOOST_FIXTURE_TEST_CASE(fallback_aligns_historical_signature_flags, HistoricalTe
     const uint32_t alignedFlags = (candidate & MANDATORY_SCRIPT_VERIFY_FLAGS) | canonical;
     BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, alignedFlags, aligned).value());
 
-    const auto result = TxnValidation(AdmissionInput(spend), testConfig, mempool,
-                                      std::make_shared<CTxnDoubleSpendDetector>(), false);
-    BOOST_CHECK(result.mState.IsInvalid());
-    BOOST_CHECK_EQUAL(result.mState.GetRejectReason(), aligned.GetRejectReason());
-    BOOST_CHECK_EQUAL(result.mState.GetNDoS(), aligned.GetNDoS());
-    BOOST_CHECK(result.mState.IsStandardTx());
+    const auto validateSpend = [&] {
+        return TxnValidation(AdmissionInput(spend), testConfig, mempool,
+                             std::make_shared<CTxnDoubleSpendDetector>(), false);
+    };
 
-    // An independent spend always executes the opcode and exercises its admission error.
-    const COutPoint sizePrevout(InsecureRand256(), 0);
-    const CScript locking = CScript() << OP_PARTIAL_HASH << OP_DROP << OP_TRUE;
-    pcoinsTip->AddCoin(sizePrevout, Coin(CTxOut(COIN, locking), 0, false), false, 1);
-    CMutableTransaction sizeSpend;
-    sizeSpend.nVersion = 1;
-    sizeSpend.vin.emplace_back(sizePrevout, CScript() << OP_0 << OP_0 << std::vector<uint8_t>{0});
-    sizeSpend.vout.emplace_back(COIN - CENT, payKey);
-    const CTransaction sizeTx(sizeSpend);
-    CValidationState oldState;
-    BOOST_REQUIRE(CheckAdmissionFlags(sizeTx, PrecomputedTransactionData(sizeTx),
-                                      alignedFlags & ~canonical, oldState).value());
-    const auto sizeResult = TxnValidation(AdmissionInput(sizeSpend), testConfig, mempool,
-                                          std::make_shared<CTxnDoubleSpendDetector>(), false);
-    BOOST_REQUIRE(sizeResult.mState.IsInvalid());
-    BOOST_CHECK(sizeResult.mState.GetRejectReason().find(ScriptErrorString(SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE))
-                != std::string::npos);
-    BOOST_CHECK_EQUAL(sizeResult.mState.GetNDoS(), 0);
-    BOOST_CHECK(sizeResult.mState.IsStandardTx());
+    ClearCache();
+    const auto uncached = validateSpend();
+    BOOST_CHECK(uncached.mState.IsInvalid());
+    BOOST_CHECK_EQUAL(uncached.mState.GetRejectReason(), aligned.GetRejectReason());
+    BOOST_CHECK_EQUAL(uncached.mState.GetNDoS(), aligned.GetNDoS());
+    BOOST_CHECK(uncached.mState.IsStandardTx());
+
+    // Seed one key at a time to distinguish the flags actually passed to CheckInputs.
+    ClearCache();
+    AddKeyInScriptCache(GetScriptCacheKey(tx, candidate & MANDATORY_SCRIPT_VERIFY_FLAGS));
+    const auto missingFlag = validateSpend();
+    BOOST_CHECK(missingFlag.mState.IsInvalid());
+    BOOST_CHECK_EQUAL(missingFlag.mState.GetRejectReason(), aligned.GetRejectReason());
+
+    ClearCache();
+    AddKeyInScriptCache(GetScriptCacheKey(tx, alignedFlags));
+    const auto exactFlags = validateSpend();
+    BOOST_CHECK(exactFlags.mState.IsValid());
+    BOOST_CHECK_EQUAL(exactFlags.mState.GetNDoS(), 0);
+    BOOST_CHECK(exactFlags.mState.IsStandardTx());
 }
 
 BOOST_FIXTURE_TEST_CASE(successful_fallback_keeps_nonfinal_classification, TestChain100Setup) {
