@@ -323,6 +323,7 @@ class PartialHashCanonicalSizeTest(BitcoinTestFramework):
             ids = set(node.getrawmempool())
             assert {self.good.hash, legal_child.hash} <= ids
             assert self.bad.hash not in ids
+            assert self.child.hash not in ids and self.cpfp.hash not in ids
             assert self.good.hash in snapshot()
             for line in log.read().decode("utf8", errors="replace").splitlines():
                 assert not (legal_child.hash in line and REASON in line), line
@@ -358,6 +359,7 @@ class PartialHashCanonicalSizeTest(BitcoinTestFramework):
         args = [arg for arg in self.extra_args[1] if not arg.startswith("-promiscuousmempoolflags=")]
         self.restart_node(1, args + ["-connect=0"])
         assert_equal(gbt_off.getbestblockhash(), self.common_tip)
+        reject(gbt_off, self.fresh)
         assert_equal(gbt_off.submitblock(baseline.getblock(old109, 0)), None)
         assert_equal(gbt_off.getbestblockhash(), old109)
         assert self.bad.hash in gbt_off.getblock(old109)["tx"]

@@ -1311,7 +1311,8 @@ static bool IsPartialHashCanonicalSizeEnabledHeight(const Config& config, int64_
         return false;
     }
     const auto activationHeight = config.GetPartialHashCanonicalSizeHeight();
-    return activationHeight && height >= *activationHeight;
+    return activationHeight && *activationHeight >= 0 && *activationHeight < static_cast<int64_t>(MEMPOOL_HEIGHT) &&
+           height >= *activationHeight;
 }
 
 bool IsPartialHashCanonicalSizeEnabled(const Config& config, int height) {
@@ -1492,6 +1493,10 @@ static bool CalculateMempoolAncestors(
         return false;
     }
     return true;
+}
+
+uint32_t GetAlignedPartialHashFallbackFlags(uint32_t candidateFlags) {
+    return (candidateFlags & MANDATORY_SCRIPT_VERIFY_FLAGS) | SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE;
 }
 
 static uint32_t GetScriptVerifyFlags(const Config &config, bool genesisEnabled,
@@ -2078,7 +2083,7 @@ CTxnValResult TxnValidation(
         // Also verify without the mandatory bits that this candidate hasn't activated.
         if (canonicalPartialHashSize && (MANDATORY_SCRIPT_VERIFY_FLAGS & ~currentBlockScriptVerifyFlags)) {
             CValidationState alignedState = state;
-            const uint32_t alignedFlags = (MANDATORY_SCRIPT_VERIFY_FLAGS & currentBlockScriptVerifyFlags) | canonicalFlag;
+            const uint32_t alignedFlags = GetAlignedPartialHashFallbackFlags(currentBlockScriptVerifyFlags);
             if (!passesFallback(alignedFlags, alignedState)) {
                 return Result{state, pTxInputData, vCoinsToUncache};
             }

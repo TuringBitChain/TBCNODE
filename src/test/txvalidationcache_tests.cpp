@@ -647,7 +647,21 @@ BOOST_FIXTURE_TEST_CASE(fallback_aligns_historical_signature_flags, HistoricalTe
     BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, SCRIPT_ENABLE_SIGHASH_FORKID | canonical, first).value());
     BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, candidate, block).value());
     BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, MANDATORY_SCRIPT_VERIFY_FLAGS | canonical, mandatory).value());
-    BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, (candidate & MANDATORY_SCRIPT_VERIFY_FLAGS) | canonical, aligned).value());
+    const uint32_t alignedFlags = GetAlignedPartialHashFallbackFlags(candidate);
+    BOOST_CHECK_EQUAL(alignedFlags, (candidate & MANDATORY_SCRIPT_VERIFY_FLAGS) | canonical);
+    BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, alignedFlags, aligned).value());
+
+    // Check the rule selected by that mask independently of signature evaluation.
+    const CScript sizeArgs = CScript() << OP_0 << OP_0 << std::vector<uint8_t>{0};
+    const CScript sizeCheck = CScript() << OP_PARTIAL_HASH << OP_DROP << OP_TRUE;
+    ScriptError sizeError = SCRIPT_ERR_UNKNOWN_ERROR;
+    const auto verifySize = [&](uint32_t flags) {
+        return VerifyScript(testConfig, true, task::CCancellationSource::Make()->GetToken(),
+                            sizeArgs, sizeCheck, flags, BaseSignatureChecker{}, &sizeError).value();
+    };
+    BOOST_REQUIRE(verifySize(alignedFlags & ~canonical));
+    BOOST_CHECK(!verifySize(alignedFlags));
+    BOOST_CHECK_EQUAL(sizeError, SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE);
 
     const auto result = TxnValidation(AdmissionInput(spend), testConfig, mempool,
                                       std::make_shared<CTxnDoubleSpendDetector>(), false);

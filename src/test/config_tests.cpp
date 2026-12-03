@@ -337,6 +337,14 @@ BOOST_AUTO_TEST_CASE(max_send_queues_size) {
 }
 
 BOOST_AUTO_TEST_CASE(partial_hash_activation_configuration) {
+    struct InvalidActivationConfig : DummyConfig {
+        std::optional<int> GetPartialHashCanonicalSizeHeight() const override { return -1; }
+    } invalidConfig;
+    CBlockIndex genesis;
+    genesis.nHeight = 0;
+    BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(invalidConfig, 0));
+    BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(invalidConfig, &genesis));
+
     GlobalConfig global;
     DummyConfig dummy;
     BOOST_CHECK(!global.GetPartialHashCanonicalSizeHeight().has_value()); // MainNet fixture

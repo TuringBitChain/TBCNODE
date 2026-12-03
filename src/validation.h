@@ -669,6 +669,8 @@ bool IsSchnorrMultisigEnabled(const Config &config, const CBlockIndex *pindexPre
 
 bool IsPartialHashCanonicalSizeEnabled(const Config& config, int height);
 bool IsPartialHashCanonicalSizeEnabled(const Config& config, const CBlockIndex* pindexPrev);
+/** Flags for the historical-height fallback once canonical partial-hash sizes are active. */
+uint32_t GetAlignedPartialHashFallbackFlags(uint32_t candidateFlags);
 
 /**
  * A function used to produce a default value for a number of Low priority threads
