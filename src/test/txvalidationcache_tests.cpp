@@ -647,21 +647,8 @@ BOOST_FIXTURE_TEST_CASE(fallback_aligns_historical_signature_flags, HistoricalTe
     BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, SCRIPT_ENABLE_SIGHASH_FORKID | canonical, first).value());
     BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, candidate, block).value());
     BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, MANDATORY_SCRIPT_VERIFY_FLAGS | canonical, mandatory).value());
-    const uint32_t alignedFlags = GetAlignedPartialHashFallbackFlags(candidate);
-    BOOST_CHECK_EQUAL(alignedFlags, (candidate & MANDATORY_SCRIPT_VERIFY_FLAGS) | canonical);
+    const uint32_t alignedFlags = (candidate & MANDATORY_SCRIPT_VERIFY_FLAGS) | canonical;
     BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, alignedFlags, aligned).value());
-
-    // Check the rule selected by that mask independently of signature evaluation.
-    const CScript sizeArgs = CScript() << OP_0 << OP_0 << std::vector<uint8_t>{0};
-    const CScript sizeCheck = CScript() << OP_PARTIAL_HASH << OP_DROP << OP_TRUE;
-    ScriptError sizeError = SCRIPT_ERR_UNKNOWN_ERROR;
-    const auto verifySize = [&](uint32_t flags) {
-        return VerifyScript(testConfig, true, task::CCancellationSource::Make()->GetToken(),
-                            sizeArgs, sizeCheck, flags, BaseSignatureChecker{}, &sizeError).value();
-    };
-    BOOST_REQUIRE(verifySize(alignedFlags & ~canonical));
-    BOOST_CHECK(!verifySize(alignedFlags));
-    BOOST_CHECK_EQUAL(sizeError, SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE);
 
     const auto result = TxnValidation(AdmissionInput(spend), testConfig, mempool,
                                       std::make_shared<CTxnDoubleSpendDetector>(), false);
@@ -669,6 +656,26 @@ BOOST_FIXTURE_TEST_CASE(fallback_aligns_historical_signature_flags, HistoricalTe
     BOOST_CHECK_EQUAL(result.mState.GetRejectReason(), aligned.GetRejectReason());
     BOOST_CHECK_EQUAL(result.mState.GetNDoS(), aligned.GetNDoS());
     BOOST_CHECK(result.mState.IsStandardTx());
+
+    // An independent spend always executes the opcode and exercises its admission error.
+    const COutPoint sizePrevout(InsecureRand256(), 0);
+    const CScript locking = CScript() << OP_PARTIAL_HASH << OP_DROP << OP_TRUE;
+    pcoinsTip->AddCoin(sizePrevout, Coin(CTxOut(COIN, locking), 0, false), false, 1);
+    CMutableTransaction sizeSpend;
+    sizeSpend.nVersion = 1;
+    sizeSpend.vin.emplace_back(sizePrevout, CScript() << OP_0 << OP_0 << std::vector<uint8_t>{0});
+    sizeSpend.vout.emplace_back(COIN - CENT, payKey);
+    const CTransaction sizeTx(sizeSpend);
+    CValidationState oldState;
+    BOOST_REQUIRE(CheckAdmissionFlags(sizeTx, PrecomputedTransactionData(sizeTx),
+                                      alignedFlags & ~canonical, oldState).value());
+    const auto sizeResult = TxnValidation(AdmissionInput(sizeSpend), testConfig, mempool,
+                                          std::make_shared<CTxnDoubleSpendDetector>(), false);
+    BOOST_REQUIRE(sizeResult.mState.IsInvalid());
+    BOOST_CHECK(sizeResult.mState.GetRejectReason().find(ScriptErrorString(SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE))
+                != std::string::npos);
+    BOOST_CHECK_EQUAL(sizeResult.mState.GetNDoS(), 0);
+    BOOST_CHECK(sizeResult.mState.IsStandardTx());
 }
 
 BOOST_FIXTURE_TEST_CASE(successful_fallback_keeps_nonfinal_classification, TestChain100Setup) {

@@ -1495,10 +1495,6 @@ static bool CalculateMempoolAncestors(
     return true;
 }
 
-uint32_t GetAlignedPartialHashFallbackFlags(uint32_t candidateFlags) {
-    return (candidateFlags & MANDATORY_SCRIPT_VERIFY_FLAGS) | SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE;
-}
-
 static uint32_t GetScriptVerifyFlags(const Config &config, bool genesisEnabled,
                                      bool canonicalPartialHashSize) {
     // Check inputs based on the set of flags we activate.
@@ -2083,7 +2079,7 @@ CTxnValResult TxnValidation(
         // Also verify without the mandatory bits that this candidate hasn't activated.
         if (canonicalPartialHashSize && (MANDATORY_SCRIPT_VERIFY_FLAGS & ~currentBlockScriptVerifyFlags)) {
             CValidationState alignedState = state;
-            const uint32_t alignedFlags = GetAlignedPartialHashFallbackFlags(currentBlockScriptVerifyFlags);
+            const uint32_t alignedFlags = (MANDATORY_SCRIPT_VERIFY_FLAGS & currentBlockScriptVerifyFlags) | canonicalFlag;
             if (!passesFallback(alignedFlags, alignedState)) {
                 return Result{state, pTxInputData, vCoinsToUncache};
             }
