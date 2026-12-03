@@ -68,6 +68,9 @@ std::unique_ptr<CBlockTemplate> JournalingBlockAssembler::CreateNewBlock(const C
 
     // Get tip we're builing on
     LOCK(cs_main);
+    if (IsPartialHashCrossingFatal()) {
+        throw std::runtime_error(PARTIAL_HASH_MINING_DISABLED);
+    }
     CBlockIndex* pindexPrevNew { chainActive.Tip() };
 
     {

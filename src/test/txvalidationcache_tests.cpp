@@ -565,3 +565,135 @@ BOOST_AUTO_TEST_CASE(checkinputs_test) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+namespace {
+struct HistoricalTestnetSetup : TestingSetup {
+    HistoricalTestnetSetup() : TestingSetup(CBaseChainParams::TESTNET) {}
+};
+
+TxInputDataSPtr AdmissionInput(const CMutableTransaction& tx) {
+    return std::make_shared<CTxInputData>(TxIdTrackerWPtr{}, MakeTransactionRef(tx),
+        TxSource::rpc, TxValidationPriority::normal, GetTime(), false);
+}
+
+std::optional<bool> CheckAdmissionFlags(const CTransaction& tx, const PrecomputedTransactionData& txdata,
+                                       uint32_t flags,
+                                       CValidationState& state, bool cache = false,
+                                       std::vector<CScriptCheck>* checks = nullptr) {
+    return CheckInputs(task::CCancellationSource::Make()->GetToken(), GlobalConfig::GetConfig(),
+                       true, tx, state, pcoinsTip, true, flags, false, cache,
+                       txdata, checks);
+}
+}
+
+BOOST_AUTO_TEST_SUITE(partial_hash_admission_tests)
+
+BOOST_FIXTURE_TEST_CASE(cache_separates_canonical_flag, TestChain100Setup) {
+    LOCK(cs_main);
+    const COutPoint prevout(InsecureRand256(), 0);
+    const CScript locking = CScript() << OP_0 << OP_0 << std::vector<uint8_t>{0}
+                                      << OP_PARTIAL_HASH << OP_DROP << OP_TRUE;
+    pcoinsTip->AddCoin(prevout, Coin(CTxOut(COIN, locking), 1, false), false,
+                       testConfig.GetGenesisActivationHeight());
+    CMutableTransaction spend;
+    spend.vin.emplace_back(prevout);
+    spend.vout.emplace_back(CENT, CScript() << OP_TRUE);
+    const CTransaction tx(spend);
+    const PrecomputedTransactionData txdata(tx);
+    CValidationState state;
+    BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, 0, state, true).value());
+    std::vector<CScriptCheck> checks;
+    BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, 0, state, true, &checks).value());
+    BOOST_REQUIRE(checks.empty());
+    const auto result = CheckAdmissionFlags(tx, txdata, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, state);
+    BOOST_REQUIRE(result.has_value());
+    BOOST_CHECK(!*result);
+    BOOST_CHECK(state.GetRejectReason().find(ScriptErrorString(SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE))
+                != std::string::npos);
+}
+
+BOOST_FIXTURE_TEST_CASE(fallback_aligns_historical_signature_flags, HistoricalTestnetSetup) {
+    LOCK(cs_main);
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), 0);
+    BOOST_REQUIRE(testConfig.SetGenesisActivationHeight(1));
+    BOOST_REQUIRE(testConfig.SetPartialHashCanonicalSizeHeight(1));
+    BOOST_REQUIRE(testConfig.SetPromiscuousMempoolFlags(0, nullptr));
+    BOOST_REQUIRE(!IsUAHFenabled(testConfig, chainActive.Tip()));
+    BOOST_REQUIRE(!IsDAAEnabled(testConfig, chainActive.Tip()));
+    BOOST_REQUIRE(!IsSchnorrMultisigEnabled(testConfig, chainActive.Tip()));
+
+    // An ordinary signed payment distinguishes the two signature-hash regimes
+    // without depending on the policy classification of an unknown output script.
+    CKey key;
+    key.MakeNewKey(true);
+    const CScript payKey = CScript() << ToByteVector(key.GetPubKey()) << OP_CHECKSIG;
+    const COutPoint prevout(InsecureRand256(), 0);
+    pcoinsTip->AddCoin(prevout, Coin(CTxOut(COIN, payKey), 0, false), false, 1);
+    CMutableTransaction spend;
+    spend.nVersion = 1;
+    spend.vin.emplace_back(prevout);
+    spend.vout.emplace_back(COIN - CENT, payKey);
+    std::vector<uint8_t> signature;
+    BOOST_REQUIRE(key.Sign(SignatureHash(payKey, CTransaction(spend), 0, SigHashType().withForkId(), COIN),
+                           signature));
+    signature.push_back(SIGHASH_ALL | SIGHASH_FORKID);
+    spend.vin[0].scriptSig << signature;
+    const CTransaction tx(spend);
+    const PrecomputedTransactionData txdata(tx);
+    const uint32_t canonical = SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE;
+    const uint32_t candidate = SCRIPT_GENESIS | SCRIPT_VERIFY_SIGPUSHONLY | canonical;
+    BOOST_REQUIRE((MANDATORY_SCRIPT_VERIFY_FLAGS & ~candidate) != 0);
+    CValidationState first, block, mandatory, aligned;
+    BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, SCRIPT_ENABLE_SIGHASH_FORKID | canonical, first).value());
+    BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, candidate, block).value());
+    BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, MANDATORY_SCRIPT_VERIFY_FLAGS | canonical, mandatory).value());
+    BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, (candidate & MANDATORY_SCRIPT_VERIFY_FLAGS) | canonical, aligned).value());
+
+    const auto result = TxnValidation(AdmissionInput(spend), testConfig, mempool,
+                                      std::make_shared<CTxnDoubleSpendDetector>(), false);
+    BOOST_CHECK(result.mState.IsInvalid());
+    BOOST_CHECK_EQUAL(result.mState.GetRejectReason(), aligned.GetRejectReason());
+    BOOST_CHECK_EQUAL(result.mState.GetNDoS(), aligned.GetNDoS());
+    BOOST_CHECK(result.mState.IsStandardTx());
+}
+
+BOOST_FIXTURE_TEST_CASE(successful_fallback_keeps_nonfinal_classification, TestChain100Setup) {
+    BOOST_REQUIRE(testConfig.SetGenesisActivationHeight(2));
+    BOOST_REQUIRE(testConfig.SetPromiscuousMempoolFlags(0, nullptr));
+    const int csvHeight = testConfig.GetChainParams().GetConsensus().CSVHeight;
+    const CScript payKey = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    while (chainActive.Height() + 1 < csvHeight) {
+        const int previousHeight = chainActive.Height();
+        CreateAndProcessBlock({}, payKey);
+        BOOST_REQUIRE_EQUAL(chainActive.Height(), previousHeight + 1);
+    }
+    const COutPoint prevout(InsecureRand256(), 0);
+    const CScript relativeLock = CScript() << OP_1 << OP_CHECKSEQUENCEVERIFY << OP_DROP << OP_TRUE;
+    CMutableTransaction spend;
+    spend.nVersion = 2;
+    spend.nLockTime = csvHeight + 10;
+    spend.vin.emplace_back(prevout, CScript{}, CTxIn::SEQUENCE_FINAL - 1);
+    spend.vout.emplace_back(COIN - CENT, payKey);
+    const CTransaction tx(spend);
+    const PrecomputedTransactionData txdata(tx);
+    {
+        LOCK(cs_main);
+        pcoinsTip->AddCoin(prevout, Coin(CTxOut(COIN, relativeLock), 1, false), false, 2);
+        CValidationState block, mandatory;
+        const uint32_t flags = MANDATORY_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE;
+        BOOST_REQUIRE(!CheckAdmissionFlags(tx, txdata, flags | SCRIPT_VERIFY_CHECKSEQUENCEVERIFY, block).value());
+        BOOST_REQUIRE(CheckAdmissionFlags(tx, txdata, flags, mandatory).value());
+    }
+
+    CTxMemPool pool;
+    CTxnValidator validator(testConfig, pool, std::make_shared<CTxnDoubleSpendDetector>(), connman->GetTxIdTracker());
+    const auto status = validator.processValidation(AdmissionInput(spend), nullptr);
+    BOOST_REQUIRE_MESSAGE(status.IsValid(), status.GetRejectReason());
+    BOOST_CHECK(status.IsNonFinal());
+    BOOST_CHECK(status.IsStandardTx());
+    BOOST_CHECK_EQUAL(status.GetNDoS(), 0);
+    BOOST_CHECK(pool.getNonFinalPool().exists(tx.GetId()));
+    BOOST_CHECK(!pool.Exists(tx.GetId()));
+}
+
+BOOST_AUTO_TEST_SUITE_END()

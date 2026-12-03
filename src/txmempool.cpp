@@ -13,7 +13,9 @@
 #include "logging.h"
 #include "policy/fees.h"
 #include "policy/policy.h"
+#include "script/script.h"
 #include "streams.h"
+#include "taskcancellation.h"
 #include "timedata.h"
 #include "util.h"
 #include "utilmoneystr.h"
@@ -23,6 +25,7 @@
 #include "version.h"
 #include <boost/range/adaptor/reversed.hpp>
 #include <config.h>
+#include <vector>
 
 using namespace mining;
 
@@ -744,6 +747,113 @@ void CTxMemPool::RemoveForReorg(
         CalculateDescendantsNL(it, setAllRemoves);
     }
     removeStagedNL(setAllRemoves, false, changeSet, MemPoolRemovalReason::REORG);
+}
+
+namespace {
+bool ContainsPartialHashOrMalformed(const CScript& script) {
+    auto pc = script.begin();
+    while (pc != script.end()) {
+        opcodetype op;
+        if (!script.GetOp(pc, op) || op == OP_PARTIAL_HASH) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MayExecutePartialHash(const CTransaction& tx, const CCoinsViewCache& view) {
+    for (const auto& input : tx.vin) {
+        const Coin& coin = view.AccessCoin(input.prevout);
+        if (coin.IsSpent() || ContainsPartialHashOrMalformed(coin.GetTxOut().scriptPubKey)) {
+            return true;
+        }
+
+        const CScript& scriptSig = input.scriptSig;
+        if (!IsP2SH(coin.GetTxOut().scriptPubKey)) {
+            if (ContainsPartialHashOrMalformed(scriptSig)) {
+                return true;
+            }
+            continue;
+        }
+
+        // A pre-Genesis P2SH spend also executes the final pushed byte string.
+        // A small integer's stack representation cannot contain OP_PARTIAL_HASH.
+        auto pc = scriptSig.begin();
+        std::vector<uint8_t> lastPush;
+        while (pc != scriptSig.end()) {
+            opcodetype op;
+            if (!scriptSig.GetOp(pc, op, lastPush) || op > OP_16) {
+                return true;
+            }
+        }
+        if (ContainsPartialHashOrMalformed(CScript(lastPush.begin(), lastPush.end()))) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+CTxMemPool::PartialHashCleanupResult CTxMemPool::RemoveForPartialHashCanonicalSize(
+    const Config& config, CCoinsViewCache* coins,
+    const CJournalChangeSetPtr& changeSet, uint32_t nextBlockFlags) {
+    AssertLockHeld(cs_main);
+    assert(coins);
+    PartialHashCleanupResult result;
+    std::vector<TxId> invalid;
+    {
+        std::shared_lock lock(smtx);
+        CCoinsViewMemPool mempoolView(coins, *this);
+        CCoinsViewCache view(&mempoolView);
+        const auto token = task::CCancellationSource::Make()->GetToken();
+        for (const auto& entry : mapTx) {
+            const auto& tx = entry.GetTx();
+            if (tx.IsCoinBase()) {
+                continue;
+            }
+            if (!view.HaveInputs(tx)) {
+                result.status = PartialHashCleanupResult::Status::Incomplete;
+                ++result.skippedCount;
+                LogPrintf("Missing inputs for tx %s during canonical OP_PARTIAL_HASH cleanup\n",
+                          tx.GetId().ToString());
+                continue;
+            }
+            if (!MayExecutePartialHash(tx, view)) {
+                continue;
+            }
+            CValidationState state;
+            auto valid = CheckInputs(token, config, true, tx, state, view, true,
+                                     nextBlockFlags, false, false,
+                                     PrecomputedTransactionData(tx), nullptr);
+            if (!valid.has_value()) {
+                result.status = PartialHashCleanupResult::Status::Incomplete;
+                ++result.skippedCount;
+                LogPrintf("Unexpected cancellation for tx %s during canonical OP_PARTIAL_HASH cleanup\n",
+                          tx.GetId().ToString());
+            } else if (!*valid) {
+                LogPrint(BCLog::MEMPOOL, "Evicting tx %s at canonical OP_PARTIAL_HASH activation: %s\n",
+                         tx.GetId().ToString(), FormatStateMessage(state));
+                invalid.push_back(tx.GetId());
+            }
+        }
+    }
+    if (result.status == PartialHashCleanupResult::Status::Incomplete || invalid.empty()) {
+        return result;
+    }
+
+    std::unique_lock lock(smtx);
+    setEntries removals;
+    for (const TxId& id : invalid) {
+        const auto it = mapTx.find(id);
+        if (it != mapTx.end()) {
+            CalculateDescendantsNL(it, removals);
+        }
+    }
+    result.removedCount = removals.size();
+    if (!removals.empty()) {
+        removeStagedNL(removals, false, changeSet, MemPoolRemovalReason::REORG, true);
+    }
+    return result;
 }
 
 void CTxMemPool::removeConflictsNL(

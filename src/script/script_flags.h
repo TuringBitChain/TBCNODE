@@ -103,8 +103,11 @@ enum {
 
     SCRIPT_ENABLE_SCHNORR_MULTISIG = (1U << 20),
 
+    // Require the shortest unsigned little-endian size in OP_PARTIAL_HASH.
+    SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE = (1U << 21),
+
     // Not actual flag. Used for marking largest flag value.
-    SCRIPT_FLAG_LAST = (1U << 21)
+    SCRIPT_FLAG_LAST = (1U << 22)
 };
 
 #endif // BITCOIN_SCRIPT_SCRIPTFLAGS_H

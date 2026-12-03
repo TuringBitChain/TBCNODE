@@ -518,6 +518,19 @@ public:
             int nMedianTimePast,
             int flags);
 
+    struct PartialHashCleanupResult {
+        enum class Status { Complete, Incomplete };
+        Status status{Status::Complete};
+        size_t removedCount{0};
+        size_t skippedCount{0};
+    };
+
+    // Recheck transactions against the next block at the activation frontier.
+    // Caller holds cs_main and publishes the change set before releasing it.
+    PartialHashCleanupResult RemoveForPartialHashCanonicalSize(
+        const Config& config, CCoinsViewCache* coins,
+        const mining::CJournalChangeSetPtr& changeSet, uint32_t nextBlockFlags);
+
     void RemoveForBlock(
             const std::vector<CTransactionRef> &vtx,
             const mining::CJournalChangeSetPtr& changeSet,

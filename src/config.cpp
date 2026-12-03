@@ -5,6 +5,7 @@
 #include "config.h"
 #include "chainparams.h"
 #include "consensus/consensus.h"
+#include "txmempool.h"
 #include "validation.h"
 #include "util.h"
 #include <boost/algorithm/string.hpp>
@@ -40,6 +41,7 @@ void GlobalConfig::Reset()
     blockAssemblerType = mining::DEFAULT_BLOCK_ASSEMBLER_TYPE;
 
     genesisActivationHeight = 0;
+    ResetPartialHashCanonicalSizeHeight();
 
     mMaxConcurrentAsyncTasksPerNode = DEFAULT_NODE_ASYNC_TASKS_LIMIT;
 
@@ -427,6 +429,48 @@ void GlobalConfig::SetMiningCandidateBuilder(mining::CMiningFactory::BlockAssemb
 
 mining::CMiningFactory::BlockAssemblerType GlobalConfig::GetMiningCandidateBuilder() const {
     return blockAssemblerType;
+}
+
+static bool SetPartialHashHeightOverride(std::optional<int>& overrideHeight, int64_t height, std::string* err) {
+    if (height < 0 || height >= MEMPOOL_HEIGHT) {
+        if (err) {
+            *err = "Canonical OP_PARTIAL_HASH activation height must be between 0 and " +
+                   std::to_string(MEMPOOL_HEIGHT - 1) + ".";
+        }
+        return false;
+    }
+    overrideHeight = static_cast<int>(height);
+    return true;
+}
+
+bool GlobalConfig::SetPartialHashCanonicalSizeHeight(int64_t height, std::string* err) {
+    return SetPartialHashHeightOverride(mPartialHashCanonicalSizeHeightOverride, height, err);
+}
+
+std::optional<int> GlobalConfig::GetPartialHashCanonicalSizeHeight() const {
+    if (mPartialHashCanonicalSizeHeightOverride) {
+        return mPartialHashCanonicalSizeHeightOverride;
+    }
+    return GetChainParams().GetConsensus().partialHashCanonicalSizeHeight;
+}
+
+void GlobalConfig::ResetPartialHashCanonicalSizeHeight() {
+    mPartialHashCanonicalSizeHeightOverride.reset();
+}
+
+bool DummyConfig::SetPartialHashCanonicalSizeHeight(int64_t height, std::string* err) {
+    return SetPartialHashHeightOverride(mPartialHashCanonicalSizeHeightOverride, height, err);
+}
+
+std::optional<int> DummyConfig::GetPartialHashCanonicalSizeHeight() const {
+    if (mPartialHashCanonicalSizeHeightOverride) {
+        return mPartialHashCanonicalSizeHeightOverride;
+    }
+    return GetChainParams().GetConsensus().partialHashCanonicalSizeHeight;
+}
+
+void DummyConfig::ResetPartialHashCanonicalSizeHeight() {
+    mPartialHashCanonicalSizeHeightOverride.reset();
 }
 
 bool GlobalConfig::SetGenesisActivationHeight(int64_t genesisActivationHeightIn, std::string* err) {
@@ -859,6 +903,7 @@ DummyConfig::DummyConfig(std::string net)
 
 void DummyConfig::SetChainParams(std::string net) {
     chainParams = CreateChainParams(net);
+    ResetPartialHashCanonicalSizeHeight();
 }
 
 int DummyConfig::GetMaxConcurrentAsyncTasksPerNode() const

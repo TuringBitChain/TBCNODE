@@ -58,6 +58,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <sstream>
@@ -1305,6 +1306,23 @@ bool IsSchnorrMultisigEnabled(const Config &config, const CBlockIndex* pindexPre
     return IsSchnorrMultisigEnabled(config, pindexPrev->nHeight + 1);
 }
 
+static bool IsPartialHashCanonicalSizeEnabledHeight(const Config& config, int64_t height) {
+    if (height < 0 || height >= MEMPOOL_HEIGHT) {
+        return false;
+    }
+    const auto activationHeight = config.GetPartialHashCanonicalSizeHeight();
+    return activationHeight && height >= *activationHeight;
+}
+
+bool IsPartialHashCanonicalSizeEnabled(const Config& config, int height) {
+    return IsPartialHashCanonicalSizeEnabledHeight(config, height);
+}
+
+bool IsPartialHashCanonicalSizeEnabled(const Config& config, const CBlockIndex* pindexPrev) {
+    return pindexPrev && IsPartialHashCanonicalSizeEnabledHeight(
+        config, static_cast<int64_t>(pindexPrev->nHeight) + 1);
+}
+
 // Used to avoid mempool polluting consensus critical paths if CCoinsViewMempool
 // were somehow broken and returning the wrong scriptPubKeys.
 //
@@ -1476,7 +1494,8 @@ static bool CalculateMempoolAncestors(
     return true;
 }
 
-static uint32_t GetScriptVerifyFlags(const Config &config, bool genesisEnabled) {
+static uint32_t GetScriptVerifyFlags(const Config &config, bool genesisEnabled,
+                                     bool canonicalPartialHashSize) {
     // Check inputs based on the set of flags we activate.
     uint32_t scriptVerifyFlags = StandardScriptVerifyFlags(genesisEnabled, false);
     if (!config.GetChainParams().RequireStandard()) {
@@ -1485,6 +1504,9 @@ static uint32_t GetScriptVerifyFlags(const Config &config, bool genesisEnabled) 
             scriptVerifyFlags = config.GetPromiscuousMempoolFlags();
         }
         scriptVerifyFlags = SCRIPT_ENABLE_SIGHASH_FORKID | scriptVerifyFlags;
+        if (canonicalPartialHashSize) {
+            scriptVerifyFlags |= SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE;
+        }
     }
     // Make sure whatever we need to activate is actually activated.
     return scriptVerifyFlags;
@@ -1956,7 +1978,9 @@ CTxnValResult TxnValidation(
 
     // We are getting flags as they would be if the utxos are before genesis. 
     // "CheckInputs" is adding specific flags for each input based on its height in the main chain
-    uint32_t scriptVerifyFlags = GetScriptVerifyFlags(config, IsGenesisEnabled(config, chainActive.Height() + 1));
+    const bool canonicalPartialHashSize = IsPartialHashCanonicalSizeEnabled(config, chainActive.Tip());
+    const uint32_t scriptVerifyFlags = GetScriptVerifyFlags(
+        config, IsGenesisEnabled(config, chainActive.Height() + 1), canonicalPartialHashSize);
     // Check against previous transactions. This is done last to help
     // prevent CPU exhaustion denial-of-service attacks.
     PrecomputedTransactionData txdata(tx);
@@ -2003,76 +2027,65 @@ CTxnValResult TxnValidation(
     // There is a similar check in CreateNewBlock() to prevent creating
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
-    uint32_t currentBlockScriptVerifyFlags =
-        GetBlockScriptFlags(config, chainActive.Tip());
-    res =
-        CheckInputsFromMempoolAndCache(
-            source->GetToken(),
-            config,
-            tx,
-            state,
-            pcoinsTip,
-            view,
-            pool,
-            currentBlockScriptVerifyFlags,
-            true,
-            txdata);
-    if (!res.has_value())
-    {
+    const uint32_t currentBlockScriptVerifyFlags = GetBlockScriptFlags(config, chainActive.Tip());
+    // Each attempt starts with the admission classification and a clean reject state.
+    // A successful fallback must preserve non-final routing and the standard-tx flag.
+    CValidationState blockFlagsState = state;
+    res = CheckInputsFromMempoolAndCache(
+        source->GetToken(), config, tx, blockFlagsState, pcoinsTip, view, pool,
+        currentBlockScriptVerifyFlags, true, txdata);
+    auto recordTimeout = [&] {
         state.SetValidationTimeoutExceeded();
-        state.DoS(0, false, REJECT_NONSTANDARD,
-                 "too-long-validation-time",
-                  false,
-                  errString);
+        state.DoS(0, false, REJECT_NONSTANDARD, "too-long-validation-time", false, errString);
+    };
+    if (!res.has_value()) {
+        recordTimeout();
         return Result{state, pTxInputData, vCoinsToUncache};
     }
-    else if (!res.value())
-    {
-        // If we're using promiscuousmempoolflags, we may hit this normally.
-        // Check if current block has some flags that scriptVerifyFlags does
-        // not before printing an ominous warning.
-        if (!(~scriptVerifyFlags & currentBlockScriptVerifyFlags)) {
-            error(
-                "%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against "
-                "MANDATORY but not STANDARD flags %s, %s",
-                __func__, txid.ToString(), FormatStateMessage(state));
+    if (!*res) {
+        if ((currentBlockScriptVerifyFlags & ~scriptVerifyFlags) == 0) {
+            state = std::move(blockFlagsState);
+            if (state.IsValid()) {
+                state.Invalid(false, REJECT_INVALID, "inputs-unavailable");
+            }
+            error("%s: ConnectInputs failed against block flags after passing policy %s, %s",
+                  __func__, txid.ToString(), FormatStateMessage(state));
             return Result{state, pTxInputData, vCoinsToUncache};
         }
-        res =
-            CheckInputs(
-                source->GetToken(),
-                config,
-                false,
-                tx,
-                state,
-                view,
-                true,      /* fScriptChecks */
-                MANDATORY_SCRIPT_VERIFY_FLAGS,
-                true,      /* sigCacheStore */
-                false,     /* scriptCacheStore */
-                txdata);
-        if (!res.has_value())
-        {
-            state.SetValidationTimeoutExceeded();
-            state.DoS(0, false, REJECT_NONSTANDARD,
-                     "too-long-validation-time",
-                      false,
-                      errString);
+
+        auto passesFallback = [&](uint32_t flags, CValidationState& attempt) {
+            auto checked = CheckInputs(source->GetToken(), config, false, tx, attempt,
+                                       view, true, flags, true, false, txdata);
+            if (!checked.has_value()) {
+                recordTimeout();
+                return false;
+            }
+            if (!*checked) {
+                state = std::move(attempt);
+                error("%s: ConnectInputs failed with mempool fallback flags %u for %s: %s",
+                      __func__, flags, txid.ToString(), FormatStateMessage(state));
+                return false;
+            }
+            return true;
+        };
+        const uint32_t canonicalFlag = canonicalPartialHashSize
+            ? SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE : SCRIPT_VERIFY_NONE;
+        CValidationState fallbackState = state;
+        if (!passesFallback(MANDATORY_SCRIPT_VERIFY_FLAGS | canonicalFlag, fallbackState)) {
             return Result{state, pTxInputData, vCoinsToUncache};
         }
-        if (!res.value())
-        {
-            error(
-                "%s: ConnectInputs failed against MANDATORY but not "
-                "STANDARD flags due to promiscuous mempool %s, %s",
-                __func__, txid.ToString(), FormatStateMessage(state));
-            return Result{state, pTxInputData, vCoinsToUncache};
+        // At historical heights static mandatory flags can change script evaluation.
+        // Also verify without the mandatory bits that this candidate hasn't activated.
+        if (canonicalPartialHashSize && (MANDATORY_SCRIPT_VERIFY_FLAGS & ~currentBlockScriptVerifyFlags)) {
+            CValidationState alignedState = state;
+            const uint32_t alignedFlags = (MANDATORY_SCRIPT_VERIFY_FLAGS & currentBlockScriptVerifyFlags) | canonicalFlag;
+            if (!passesFallback(alignedFlags, alignedState)) {
+                return Result{state, pTxInputData, vCoinsToUncache};
+            }
         }
         LogPrintf("Warning: -promiscuousmempool flags set to not include "
                   "currently enforced soft forks, this may break mining or "
                   "otherwise cause instability!\n");
-        // Clear any invalid state due to promiscuousmempool flags usage.
-        state = CValidationState();
     }
     // Check a mempool conflict and a double spend attempt
     if(!dsDetector->insertTxnInputs(pTxInputData, pool, state, isFinal)) {
@@ -4043,6 +4056,9 @@ static uint32_t GetBlockScriptFlags(const Config &config,
     if (IsSchnorrMultisigEnabled(config, pChainTip)) {
         flags |= SCRIPT_ENABLE_SCHNORR_MULTISIG;
     }
+    if (IsPartialHashCanonicalSizeEnabled(config, pChainTip)) {
+        flags |= SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE;
+    }
 
     return flags;
 }
@@ -5147,6 +5163,80 @@ static void PruneBlockIndexCandidates() {
     assert(!setBlockIndexCandidates.empty());
 }
 
+static std::atomic<bool> g_fPartialHashCrossingFatal{false};
+static PartialHashFatalAbortFn g_partialHashFatalAbortFn; // guarded by cs_main
+static PartialHashPublicationTestActions g_partialHashPublicationTestActions; // guarded by cs_main
+
+bool IsPartialHashCrossingFatal() noexcept {
+    return g_fPartialHashCrossingFatal.load(std::memory_order_acquire);
+}
+
+void ResetPartialHashCrossingFatalForTesting() noexcept {
+    g_fPartialHashCrossingFatal.store(false, std::memory_order_release);
+}
+
+ScopedPartialHashFatalAbortHookForTesting::ScopedPartialHashFatalAbortHookForTesting(
+    PartialHashFatalAbortFn hook) {
+    LOCK(cs_main);
+    mPrevHook = std::exchange(g_partialHashFatalAbortFn, std::move(hook));
+}
+
+ScopedPartialHashFatalAbortHookForTesting::~ScopedPartialHashFatalAbortHookForTesting() {
+    LOCK(cs_main);
+    g_partialHashFatalAbortFn = std::move(mPrevHook);
+}
+
+ScopedPartialHashPublicationActionsForTesting::ScopedPartialHashPublicationActionsForTesting(
+    PartialHashPublicationTestActions actions) {
+    LOCK(cs_main);
+    mPrevActions = std::exchange(g_partialHashPublicationTestActions, std::move(actions));
+}
+
+ScopedPartialHashPublicationActionsForTesting::~ScopedPartialHashPublicationActionsForTesting() {
+    LOCK(cs_main);
+    g_partialHashPublicationTestActions = std::move(mPrevActions);
+}
+
+static bool IsActiveTipMatchingCoinsView() {
+    AssertLockHeld(cs_main);
+    const auto* tip = chainActive.Tip();
+    return tip && pcoinsTip && pcoinsTip->GetBestBlock() == tip->GetBlockHash();
+}
+
+static bool HandlePartialHashCrossingFailure(CValidationState& state,
+    const CJournalChangeSetPtr& changeSet, const char* reason, const std::exception* failure = nullptr) {
+    g_fPartialHashCrossingFatal.store(true, std::memory_order_release);
+    AssertLockHeld(cs_main);
+    bool clearConfirmed = true;
+    try {
+        if (changeSet) {
+            changeSet->clear();
+        }
+    } catch (...) {
+        // The destructor may retry apply(). Clearing never undoes prior mutations.
+        clearConfirmed = false;
+    }
+    try {
+        if (!state.IsError()) {
+            state.Error(reason);
+        }
+    } catch (...) {
+        // Keep the ban on mining even when error reporting itself fails.
+    }
+    try {
+        LogPrintf("Canonical OP_PARTIAL_HASH crossing failed: %s %s (journal discard %s)\n",
+                  reason, failure ? failure->what() : "", clearConfirmed ? "confirmed" : "unconfirmed");
+    } catch (...) {}
+    try {
+        if (g_partialHashFatalAbortFn) {
+            g_partialHashFatalAbortFn(state, reason, clearConfirmed);
+        } else {
+            AbortNode(state, reason);
+        }
+    } catch (...) {}
+    return false;
+}
+
 /**
  * Try to make some progress towards making pindexMostWork the active block.
  * pblock is either nullptr or a pointer to a CBlock corresponding to
@@ -5169,6 +5259,58 @@ static bool ActivateBestChainStep(
     // Disconnect active blocks which are no longer in the best chain.
     bool fBlocksDisconnected = false;
     DisconnectedBlockTransactions disconnectpool;
+    const bool wasEnabled = IsPartialHashCanonicalSizeEnabled(config, pindexOldTip);
+    bool crossedPartialHashFrontier = false;
+    bool partialHashCleanupDone = false;
+    const auto needsPartialHashCleanup = [&] {
+        return (crossedPartialHashFrontier || !wasEnabled) && !partialHashCleanupDone &&
+               IsPartialHashCanonicalSizeEnabled(config, chainActive.Tip());
+    };
+    const auto finalizePartialHashCrossingAndApply = [&] {
+        size_t removed = 0;
+        try {
+            if (!IsActiveTipMatchingCoinsView()) {
+                return HandlePartialHashCrossingFailure(state, changeSet, "canonical-partial-hash-view-mismatch");
+            }
+            const auto result = mempool.RemoveForPartialHashCanonicalSize(
+                config, pcoinsTip, changeSet, GetBlockScriptFlags(config, chainActive.Tip()));
+            if (result.status != CTxMemPool::PartialHashCleanupResult::Status::Complete) {
+                return HandlePartialHashCrossingFailure(state, changeSet, "canonical-partial-hash-cleanup-incomplete");
+            }
+            if (changeSet) {
+                if (g_partialHashPublicationTestActions.publish) {
+                    g_partialHashPublicationTestActions.publish(*changeSet);
+                } else {
+                    changeSet->apply();
+                }
+            }
+            partialHashCleanupDone = true;
+            removed = result.removedCount;
+        } catch (const std::exception& e) {
+            return HandlePartialHashCrossingFailure(state, changeSet, "canonical-partial-hash-cleanup-failed", &e);
+        } catch (...) {
+            return HandlePartialHashCrossingFailure(state, changeSet, "canonical-partial-hash-cleanup-failed");
+        }
+        if (removed) {
+            try {
+                if (g_partialHashPublicationTestActions.successLog) {
+                    g_partialHashPublicationTestActions.successLog();
+                }
+                LogPrintf("Removed %zu mempool transaction(s) (including descendants) "
+                          "at canonical OP_PARTIAL_HASH activation frontier (tip height %d)\n",
+                          removed, chainActive.Height());
+            } catch (...) {}
+        }
+        return true;
+    };
+    const auto restoreDisconnectedTransactions = [&] {
+        if (fBlocksDisconnected) {
+            if (changeSet) {
+                changeSet->updateForReorg();
+            }
+            UpdateMempoolForReorg(config, disconnectpool, true, changeSet);
+        }
+    };
     try {
         while (chainActive.Tip() && chainActive.Tip() != pindexFork) {
             if (!DisconnectTip(config, state, &disconnectpool, changeSet)) {
@@ -5213,7 +5355,8 @@ static bool ActivateBestChainStep(
                         from older chain items are once again eligible for parallel
                         validation thus wasting resources. We also don't wish to
                         end up announcing older chain items as new best tip.*/
-                        pindexOldTip && chainActive.Tip()->nChainWork == pindexOldTip->nChainWork,
+                        !crossedPartialHashFrontier && pindexOldTip &&
+                            chainActive.Tip()->nChainWork == pindexOldTip->nChainWork,
                         token,
                         config,
                         state,
@@ -5244,6 +5387,10 @@ static bool ActivateBestChainStep(
                         return false;
                     }
                 } else {
+                    if (!IsPartialHashCanonicalSizeEnabled(config, pindexConnect->nHeight) &&
+                        IsPartialHashCanonicalSizeEnabled(config, pindexConnect)) {
+                        crossedPartialHashFrontier = true;
+                    }
                     PruneBlockIndexCandidates();
                     if (!pindexOldTip ||
                         chainActive.Tip()->nChainWork > pindexOldTip->nChainWork) {
@@ -5256,21 +5403,29 @@ static bool ActivateBestChainStep(
             }
         }
 
-        if (fBlocksDisconnected)
-        {
-            // Whatever we thought this change set might be for, it's now definitely a reorg
-            changeSet->updateForReorg();
-
-            // If any blocks were disconnected, disconnectpool may be non empty. Add
-            // any disconnected transactions back to the mempool.
-            UpdateMempoolForReorg(config, disconnectpool, true, changeSet);
-        }
-
-        if(changeSet)
-        {
+        restoreDisconnectedTransactions();
+        if (needsPartialHashCleanup()) {
+            if (!finalizePartialHashCrossingAndApply()) {
+                return false;
+            }
+        } else if (changeSet) {
             changeSet->apply();
         }
         mempool.CheckMempool(pcoinsTip, changeSet);
+    }
+    catch(const CBestBlockAttachmentCancellation&) {
+        restoreDisconnectedTransactions();
+        if (needsPartialHashCleanup() && !finalizePartialHashCrossingAndApply()) {
+            return false;
+        }
+        throw;
+    }
+    catch(const CBlockValidationCancellation&) {
+        restoreDisconnectedTransactions();
+        if (needsPartialHashCleanup() && !finalizePartialHashCrossingAndApply()) {
+            return false;
+        }
+        throw;
     }
     catch(...) {
         // We were probably cancelled. Make the mempool consistent with the current tip.
@@ -5706,6 +5861,20 @@ bool InvalidateBlock(const Config &config, CValidationState &state,
         // state is used to report errors, not block related invalidity
         // (see description of ActivateBestChain)
         ActivateBestChain(task::CCancellationToken::JoinToken(source->GetToken(), GetShutdownToken()), config, state, changeSet);
+    }
+
+    if (IsPartialHashCrossingFatal()) {
+        try {
+            if (changeSet) {
+                changeSet->clear();
+            }
+        } catch (...) {
+            // Discard is unconfirmed; the ban on mining remains latched.
+        }
+        if (!state.IsError()) {
+            state.Error("canonical-partial-hash-crossing-failed");
+        }
+        return false;
     }
 
     // Check mempool & journal
@@ -6728,6 +6897,9 @@ bool TestBlockValidity(const Config &config, CValidationState &state,
                        const CBlock &block, CBlockIndex *pindexPrev,
                        BlockValidationOptions validationOptions) {
     AssertLockHeld(cs_main);
+    if (IsPartialHashCrossingFatal()) {
+        return state.Error(PARTIAL_HASH_MINING_DISABLED);
+    }
     const CChainParams &chainparams = config.GetChainParams();
 
     assert(pindexPrev && pindexPrev == chainActive.Tip());

@@ -138,6 +138,7 @@ public:
 
         // Schnorr activation height is not yet determined
         consensus.schnorrMultisigHeight = 941688;
+        consensus.partialHashCanonicalSizeHeight = std::nullopt;
 
         /**
          * The message start string is designed to be unlikely to occur in
@@ -300,6 +301,7 @@ public:
 
         // Schnorr activation height is not yet determined
         consensus.schnorrMultisigHeight = 941688;
+        consensus.partialHashCanonicalSizeHeight = std::nullopt;
 
         /**
          * The message start string is designed to be unlikely to occur in
@@ -404,6 +406,7 @@ public:
 
         // Schnorr activation height is not yet determined
         consensus.schnorrMultisigHeight = 941688;
+        consensus.partialHashCanonicalSizeHeight = std::nullopt;
 
         diskMagic[0] = 0x0b;
         diskMagic[1] = 0x11;
@@ -524,6 +527,7 @@ public:
 
         // Schnorr is always enabled on regtest.
         consensus.schnorrMultisigHeight = 0;
+        consensus.partialHashCanonicalSizeHeight = 0;
 
         diskMagic[0] = 0xfa;
         diskMagic[1] = 0xbf;
