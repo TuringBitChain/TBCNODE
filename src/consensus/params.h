@@ -8,6 +8,8 @@
 
 #include "uint256.h"
 
+#include <optional>
+
 namespace Consensus {
 
 /**
@@ -39,6 +41,8 @@ struct Params {
     int genesisHeight;
     /** Block height at which Schnorr Multisig becomes active */
     int schnorrMultisigHeight;
+    /** First block requiring canonical OP_PARTIAL_HASH sizes, if scheduled. */
+    std::optional<int> partialHashCanonicalSizeHeight;
     /**
      * Minimum blocks including miner confirmation of the total of 2016 blocks
      * in a retargeting period, (nPowTargetTimespan / nPowTargetSpacing) which

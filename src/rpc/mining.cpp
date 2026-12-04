@@ -453,6 +453,9 @@ static UniValue getblocktemplate(const Config &config,
 
     LOCK(cs_main);
 
+    if (IsPartialHashCrossingFatal()) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, PARTIAL_HASH_MINING_DISABLED);
+    }
     std::string strMode = "template";
     UniValue lpval = NullUniValue;
     std::set<std::string> setClientRules;
@@ -579,6 +582,10 @@ static UniValue getblocktemplate(const Config &config,
         // expires-immediately template to stop miners?
     }
 
+    // A long-poll request may have released cs_main since the first check.
+    if (IsPartialHashCrossingFatal()) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, PARTIAL_HASH_MINING_DISABLED);
+    }
     // Update block
     static CBlockIndex *pindexPrev;
     static int64_t nStart;

@@ -2,12 +2,18 @@
 // Copyright (c) 2019 Bitcoin Association
 // Distributed under the Open TBC software license, see the accompanying file LICENSE.
 
+#include "chain.h"
 #include "chainparams.h"
 #include "config.h"
 #include "consensus/consensus.h"
 #include "test/test_bitcoin.h"
+#include "txmempool.h"
+#include "utilstrencodings.h"
+#include "validation.h"
 
 #include <boost/test/unit_test.hpp>
+#include <array>
+#include <climits>
 #include <string>
 
 BOOST_FIXTURE_TEST_SUITE(config_tests, BasicTestingSetup)
@@ -328,6 +334,74 @@ BOOST_AUTO_TEST_CASE(max_send_queues_size) {
     uint64_t testFactor = 3;
     testConfig.SetFactorMaxSendQueuesBytes(testFactor);
     BOOST_CHECK_EQUAL(testConfig.GetMaxSendQueuesBytes(), testBlockSize * testFactor);
+}
+
+BOOST_AUTO_TEST_CASE(partial_hash_activation_configuration) {
+    struct InvalidActivationConfig : DummyConfig {
+        std::optional<int> GetPartialHashCanonicalSizeHeight() const override { return -1; }
+    } invalidConfig;
+    CBlockIndex genesis;
+    genesis.nHeight = 0;
+    BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(invalidConfig, 0));
+    BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(invalidConfig, &genesis));
+
+    GlobalConfig global;
+    DummyConfig dummy;
+    BOOST_CHECK(!global.GetPartialHashCanonicalSizeHeight().has_value()); // MainNet fixture
+    BOOST_REQUIRE(dummy.GetPartialHashCanonicalSizeHeight() == 0); // RegTest
+    for (Config* config : std::array<Config*, 2>{{&global, &dummy}}) {
+        std::string err;
+        BOOST_REQUIRE(config->SetPartialHashCanonicalSizeHeight(110));
+        for (int64_t invalid : std::array<int64_t, 3>{{-1, MEMPOOL_HEIGHT, INT64_MAX}}) {
+            BOOST_CHECK(!config->SetPartialHashCanonicalSizeHeight(invalid, &err));
+            BOOST_CHECK(!err.empty());
+            BOOST_CHECK(config->GetPartialHashCanonicalSizeHeight() == 110);
+        }
+        BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(*config, nullptr));
+        BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(*config, 109));
+        BOOST_CHECK(IsPartialHashCanonicalSizeEnabled(*config, 110));
+        CBlockIndex parent;
+        parent.nHeight = 108;
+        BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(*config, &parent));
+        parent.nHeight = 109;
+        BOOST_CHECK(IsPartialHashCanonicalSizeEnabled(*config, &parent));
+        BOOST_REQUIRE(config->SetPartialHashCanonicalSizeHeight(MEMPOOL_HEIGHT - 1));
+        parent.nHeight = MEMPOOL_HEIGHT - 2;
+        BOOST_CHECK(IsPartialHashCanonicalSizeEnabled(*config, &parent));
+        BOOST_CHECK(IsPartialHashCanonicalSizeEnabled(*config, static_cast<int>(MEMPOOL_HEIGHT - 1)));
+        parent.nHeight = MEMPOOL_HEIGHT - 1;
+        BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(*config, &parent));
+        parent.nHeight = INT_MAX;
+        BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(*config, &parent));
+        BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(*config, INT_MAX));
+        BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(*config, -1));
+        BOOST_REQUIRE(config->SetPartialHashCanonicalSizeHeight(0));
+        BOOST_CHECK(IsPartialHashCanonicalSizeEnabled(*config, 0));
+        config->ResetPartialHashCanonicalSizeHeight();
+    }
+    BOOST_CHECK(!global.GetPartialHashCanonicalSizeHeight().has_value());
+    BOOST_CHECK(dummy.GetPartialHashCanonicalSizeHeight() == 0);
+
+    BOOST_REQUIRE(global.SetPartialHashCanonicalSizeHeight(110));
+    global.Reset();
+    BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(global, 110));
+    for (const auto& network : {CBaseChainParams::MAIN, CBaseChainParams::TESTNET, CBaseChainParams::STN}) {
+        BOOST_REQUIRE(dummy.SetPartialHashCanonicalSizeHeight(110));
+        dummy.SetChainParams(network);
+        BOOST_CHECK(!dummy.GetPartialHashCanonicalSizeHeight().has_value());
+        BOOST_CHECK(!IsPartialHashCanonicalSizeEnabled(dummy, 110));
+    }
+    dummy.SetChainParams(CBaseChainParams::REGTEST);
+    BOOST_CHECK(IsPartialHashCanonicalSizeEnabled(dummy, 0));
+}
+
+BOOST_AUTO_TEST_CASE(partial_hash_height_parser) {
+    int64_t height;
+    BOOST_REQUIRE(ParseInt64("2147483646", &height));
+    BOOST_CHECK_EQUAL(height, static_cast<int64_t>(MEMPOOL_HEIGHT) - 1);
+    for (const char* raw : {"110abc", "", " 110", "110 ", "9223372036854775808"}) {
+        BOOST_CHECK(!ParseInt64(raw, &height));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

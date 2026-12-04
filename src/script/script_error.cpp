@@ -121,6 +121,8 @@ const char *ScriptErrorString(const ScriptError serror) {
             return "Signature must use SIGHASH_FORKID";
         case SCRIPT_ERR_BIG_INT:
             return "Big integer OpenSSL error";
+        case SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE:
+            return "Non-canonical OP_PARTIAL_HASH size encoding";
         case SCRIPT_ERR_UNKNOWN_ERROR:
         case SCRIPT_ERR_ERROR_COUNT:
         default:

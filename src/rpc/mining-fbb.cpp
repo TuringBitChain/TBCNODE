@@ -46,6 +46,9 @@ CMiningCandidateRef mkblocktemplate(const Config& config, bool coinbaseRequired)
 {
     LOCK(cs_main);
 
+    if (IsPartialHashCrossingFatal()) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, PARTIAL_HASH_MINING_DISABLED);
+    }
     if (!g_connman) 
     {
         throw JSONRPCError(RPC_CLIENT_P2P_DISABLED, "Error: Peer-to-peer functionality missing or disabled");

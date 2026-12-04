@@ -124,6 +124,15 @@ namespace{
     }
 
     struct TestSetup : TestChain100Setup {
+        TestSetup() {
+            // The isolated graph has four independent funding transactions.
+            const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+            while (coinbaseTxns.size() < 4) {
+                const CBlock block = CreateAndProcessBlock({}, payout);
+                coinbaseTxns.push_back(*block.vtx.front());
+            }
+        }
+
         // Remember executed tasks and ids of txns in the task.
         std::vector<std::vector<TxId>> executedTasks{};
         std::mutex executedTasksMtx;

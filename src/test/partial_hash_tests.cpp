@@ -26,6 +26,7 @@
 #include "script/limitedstack.h"
 #include "script/script.h"
 #include "taskcancellation.h"
+#include "utilstrencodings.h"
 
 #include <boost/test/unit_test.hpp>
 
@@ -73,36 +74,42 @@ valtype EncodeSizeLE(uint64_t value, size_t nbytes) {
     return v;
 }
 
-// Run a single OP_PARTIAL_HASH against the given initial stack across the
-// standard flag sets. Returns whether evaluation succeeded; on success the
-// resulting stack top is returned via `out`.
-bool RunPartialHash(const stacktype &initial, ScriptError &err, valtype *out = nullptr) {
-    const Config &config = GlobalConfig::GetConfig();
-    BaseSignatureChecker sigchecker;
-    auto source = task::CCancellationSource::Make();
+bool EvalPartialHashScript(const stacktype& initial, const CScript& script, uint32_t flags,
+                           ScriptError& err, valtype* out = nullptr) {
+    LimitedStack stack(initial, UINT32_MAX);
+    const auto result = EvalScript(GlobalConfig::GetConfig(), true,
+        task::CCancellationSource::Make()->GetToken(), stack, script, flags,
+        BaseSignatureChecker{}, &err);
+    BOOST_REQUIRE(result.has_value());
+    if (*result && out) {
+        BOOST_REQUIRE_EQUAL(stack.size(), 1U);
+        *out = stack.back().GetElement();
+    }
+    return *result;
+}
 
-    const uint32_t flags[] = {0, STANDARD_SCRIPT_VERIFY_FLAGS,
-                              MANDATORY_SCRIPT_VERIFY_FLAGS};
-    bool firstResult = false;
-    for (size_t fi = 0; fi < 3; ++fi) {
-        err = SCRIPT_ERR_OK;
-        LimitedStack stack(initial, UINT32_MAX);
-        auto r = EvalScript(config, true, source->GetToken(), stack,
-                            CScript() << OP_PARTIAL_HASH, flags[fi], sigchecker,
-                            &err);
-        bool ok = r.value();
-        if (fi == 0) {
-            firstResult = ok;
-            if (ok && out && stack.size() > 0) {
-                *out = stack.stacktop(-1).GetElement();
+bool EvalPartialHash(const stacktype& initial, uint32_t flags, ScriptError& err,
+                     valtype* out = nullptr) {
+    return EvalPartialHashScript(initial, CScript() << OP_PARTIAL_HASH, flags, err, out);
+}
+
+void CheckHashEncoding(const stacktype& initial, const valtype& digest, bool canonical) {
+    const uint32_t flagsToTest[] = {0, MANDATORY_SCRIPT_VERIFY_FLAGS,
+        SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, STANDARD_SCRIPT_VERIFY_FLAGS};
+    for (const uint32_t flags : flagsToTest) {
+        BOOST_TEST_CONTEXT("flags=" << flags << " size=" << HexStr(initial.back())) {
+            ScriptError err;
+            valtype hash;
+            if (!canonical && (flags & SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE)) {
+                BOOST_CHECK(!EvalPartialHash(initial, flags, err));
+                BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE);
+            } else {
+                BOOST_REQUIRE(EvalPartialHash(initial, flags, err, &hash));
+                BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+                BOOST_CHECK(hash == digest);
             }
-        } else {
-            // OP_PARTIAL_HASH is not gated by any flag: every flag set must
-            // agree on accept/reject.
-            BOOST_CHECK_EQUAL(ok, firstResult);
         }
     }
-    return firstResult;
 }
 
 // Recreate the exact CSHA256 resumption path used by OP_PARTIAL_HASH, but do it
@@ -140,7 +147,7 @@ BOOST_AUTO_TEST_CASE(full_hash_empty_midstate) {
     ScriptError err;
     valtype out;
     stacktype stack = {D0, valtype{}, EncodeSizeLE(D0.size(), 1)};
-    BOOST_CHECK(RunPartialHash(stack, err, &out));
+    BOOST_CHECK(EvalPartialHash(stack, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, err, &out));
     BOOST_CHECK(out == SHA_D0);
 }
 
@@ -150,7 +157,7 @@ BOOST_AUTO_TEST_CASE(partial_hash_aligned_midstate) {
     valtype out;
     // partHashSize = 96 - 32 = 64 (block aligned), the legitimate use.
     stacktype stack = {D1, MIDSTATE, EncodeSizeLE(96, 1)};
-    BOOST_CHECK(RunPartialHash(stack, err, &out));
+    BOOST_CHECK(EvalPartialHash(stack, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, err, &out));
     BOOST_CHECK(out == FULL96);
 }
 
@@ -189,7 +196,7 @@ BOOST_AUTO_TEST_CASE(unaligned_resume_depends_on_prefilled_buffer_bytes) {
 BOOST_AUTO_TEST_CASE(too_few_stack_items) {
     ScriptError err;
     stacktype stack = {D0, valtype{}};
-    BOOST_CHECK(!RunPartialHash(stack, err));
+    BOOST_CHECK(!EvalPartialHash(stack, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, err));
     BOOST_CHECK_EQUAL(err, SCRIPT_ERR_INVALID_STACK_OPERATION);
 }
 
@@ -197,7 +204,7 @@ BOOST_AUTO_TEST_CASE(too_few_stack_items) {
 BOOST_AUTO_TEST_CASE(empty_midstate_size_mismatch) {
     ScriptError err;
     stacktype stack = {D0, valtype{}, EncodeSizeLE(D0.size() + 1, 1)};
-    BOOST_CHECK(!RunPartialHash(stack, err));
+    BOOST_CHECK(!EvalPartialHash(stack, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, err));
     BOOST_CHECK_EQUAL(err, SCRIPT_ERR_INVALID_STACK_OPERATION);
 }
 
@@ -205,7 +212,7 @@ BOOST_AUTO_TEST_CASE(empty_midstate_size_mismatch) {
 BOOST_AUTO_TEST_CASE(bad_midstate_length) {
     ScriptError err;
     stacktype stack = {D1, valtype(16, 0x11), EncodeSizeLE(96, 1)};
-    BOOST_CHECK(!RunPartialHash(stack, err));
+    BOOST_CHECK(!EvalPartialHash(stack, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, err));
     BOOST_CHECK_EQUAL(err, SCRIPT_ERR_INVALID_STACK_OPERATION);
 }
 
@@ -214,7 +221,7 @@ BOOST_AUTO_TEST_CASE(midstate_size_too_small) {
     ScriptError err;
     // remaining = 32, declared total = 16 < 32.
     stacktype stack = {D1, MIDSTATE, EncodeSizeLE(16, 1)};
-    BOOST_CHECK(!RunPartialHash(stack, err));
+    BOOST_CHECK(!EvalPartialHash(stack, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, err));
     BOOST_CHECK_EQUAL(err, SCRIPT_ERR_INVALID_STACK_OPERATION);
 }
 
@@ -229,7 +236,7 @@ BOOST_AUTO_TEST_CASE(unaligned_parthashsize_rejected) {
     ScriptError err;
     // remaining = 32, declared total = 64 => partHashSize = 32 (not % 64 == 0).
     stacktype stack = {D1, MIDSTATE, EncodeSizeLE(64, 1)};
-    BOOST_CHECK(!RunPartialHash(stack, err));
+    BOOST_CHECK(!EvalPartialHash(stack, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, err));
     BOOST_CHECK_EQUAL(err, SCRIPT_ERR_INVALID_STACK_OPERATION);
 }
 
@@ -239,8 +246,118 @@ BOOST_AUTO_TEST_CASE(oversized_size_field_rejected) {
     ScriptError err;
     // 9-byte little-endian encoding of 96.
     stacktype stack = {D1, MIDSTATE, EncodeSizeLE(96, 9)};
-    BOOST_CHECK(!RunPartialHash(stack, err));
+    BOOST_CHECK(!EvalPartialHash(stack, SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE, err));
     BOOST_CHECK_EQUAL(err, SCRIPT_ERR_INVALID_STACK_OPERATION);
+}
+
+BOOST_AUTO_TEST_CASE(unsigned_encoding_vectors) {
+    BOOST_CHECK((STANDARD_SCRIPT_VERIFY_FLAGS & SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE) != 0);
+    BOOST_CHECK((MANDATORY_SCRIPT_VERIFY_FLAGS & SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE) == 0);
+    BOOST_CHECK_EQUAL(ScriptErrorString(SCRIPT_ERR_BIG_INT), "Big integer OpenSSL error");
+    BOOST_CHECK_EQUAL(ScriptErrorString(SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE),
+                      "Non-canonical OP_PARTIAL_HASH size encoding");
+
+    // Digests for fresh hashes were generated by hashlib.sha256(0x5a repeated n times).
+    const valtype emptyDigest = ParseHex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    for (const valtype& encoding : std::vector<valtype>{{}, {0}, {0, 0}}) {
+        CheckHashEncoding({{}, {}, encoding}, emptyDigest, encoding.empty());
+    }
+    CheckHashEncoding({D0, {}, {0x40}}, SHA_D0, true);
+    CheckHashEncoding({D0, {}, {0x40, 0}}, SHA_D0, false);
+    CheckHashEncoding({D0, {}, EncodeSizeLE(64, 8)}, SHA_D0, false);
+    CheckHashEncoding({D1, MIDSTATE, {0x60}}, FULL96, true);
+    CheckHashEncoding({D1, MIDSTATE, {0x60, 0}}, FULL96, false);
+
+    struct Example { size_t size; valtype encoding; const char* digest; };
+    const Example examples[] = {
+        {127, {0x7f}, "f4651f880655488aadc1ea0287ef8954296d9e7487a642bd4800744e15ee3771"},
+        {128, {0x80}, "349d65e9ba1de7b0a13f9a3eadcc5b0202f15d6008fe9477f2a7b80f6194b20f"},
+        {255, {0xff}, "5eafdbb13cccab804d9930ea2df696d53ed9cfdba989078c04ff57a45873d664"},
+        {256, {0, 1}, "8bfe96b7ab7217459a0d2f0b4b020a21e5976fec991eba4803711536093ca1b2"},
+        {32768, {0, 0x80}, "b78aabbda3b7179baac5a4c9cfda66a6d6a40697bacc1eedf5c1935ca2491893"}
+    };
+    for (const auto& example : examples) {
+        const valtype data(example.size, 0x5a);
+        const auto digest = ParseHex(example.digest);
+        CheckHashEncoding({data, {}, example.encoding}, digest, true);
+        valtype padded = example.encoding;
+        padded.push_back(0);
+        CheckHashEncoding({data, {}, padded}, digest, false);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(resume_after_2624_bytes) {
+    // M[i] = i % 251. The OpenSSL SHA256_CTX state after the first 2624
+    // bytes is encoded as eight big-endian words. The digest covers all 2657.
+    const valtype mid = ParseHex("fde6f92fbdad99b7f223bb48094bd09cf600cddebf2fb5e88a6ce263bfcae6dc");
+    const valtype digest = ParseHex("037b63544363052c8cabdca1b0b32e81c9669ff52fb85295fc1833d44533f6af");
+    valtype suffix;
+    for (size_t i = 2624; i < 2657; ++i) {
+        suffix.push_back(static_cast<uint8_t>(i % 251));
+    }
+    CheckHashEncoding({suffix, mid, {0x61, 0x0a}}, digest, true);
+    CheckHashEncoding({suffix, mid, {0x61, 0x0a, 0}}, digest, false);
+}
+
+BOOST_AUTO_TEST_CASE(full_uint64_domain_and_error_order) {
+    // OpenSSL SHA256_CTX seeded with MIDSTATE and (size - suffix.size()) * 8
+    // bits processed, modulo 2^64, as required by SHA-256 length padding.
+    struct Example { uint64_t size; const char* digest; };
+    const Example examples[] = {
+        {UINT64_MAX / 2, "06b914a662f1aab746bcd582c0686a40a929d9b0f4a590102306e0a4cec0799e"},
+        {UINT64_MAX / 2 + 1, "96f19181c91c5fffb828842382e2acff91c5f37d59fef3ec1ed6022dd2bfab5d"},
+        {UINT64_MAX, "06b914a662f1aab746bcd582c0686a40a929d9b0f4a590102306e0a4cec0799e"}
+    };
+    for (const auto& example : examples) {
+        const valtype suffix(example.size % 64, 0x5a);
+        CheckHashEncoding({suffix, MIDSTATE, EncodeSizeLE(example.size, 8)}, ParseHex(example.digest), true);
+    }
+    ScriptError err;
+    const uint32_t flags = SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE;
+    BOOST_CHECK(!EvalPartialHash({{}, {0xff}, valtype(9, 0)}, flags, err));
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_INVALID_STACK_OPERATION);
+    BOOST_CHECK(!EvalPartialHash({{}, {0xff}, {0}}, flags, err));
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE);
+}
+
+BOOST_AUTO_TEST_CASE(execution_and_push_boundaries) {
+    const uint32_t flags = SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE | SCRIPT_VERIFY_MINIMALDATA;
+    ScriptError err;
+    BOOST_REQUIRE(EvalPartialHashScript({D0, {}, {0x40, 0}},
+        CScript() << OP_0 << OP_IF << OP_PARTIAL_HASH << OP_ENDIF, flags, err));
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+
+    // A minimal push can still carry a noncanonical size; OP_CAT can create one too.
+    BOOST_CHECK(!EvalPartialHashScript({D0, {}},
+        CScript() << valtype{0x40, 0} << OP_PARTIAL_HASH, flags, err));
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE);
+    BOOST_CHECK(!EvalPartialHashScript({D0, {}, {0x40}, {0}},
+        CScript() << OP_CAT << OP_PARTIAL_HASH, flags, err));
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE);
+
+    CScript nonminimalPush;
+    nonminimalPush << OP_PUSHDATA1;
+    nonminimalPush.push_back(1);
+    nonminimalPush.push_back(0x40);
+    nonminimalPush << OP_PARTIAL_HASH;
+    BOOST_CHECK(!EvalPartialHashScript({D0, {}}, nonminimalPush, flags, err));
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_MINIMALDATA);
+}
+
+BOOST_AUTO_TEST_CASE(pre_genesis_p2sh_redeem_script) {
+    const CScript redeem = CScript() << OP_PARTIAL_HASH << SHA_D0 << OP_EQUAL;
+    const CScript lock = CScript() << OP_HASH160 << ToByteVector(CScriptID(redeem)) << OP_EQUAL;
+    const CScript unlock = CScript() << D0 << OP_0 << valtype{0x40, 0} << ToByteVector(redeem);
+    const auto token = task::CCancellationSource::Make()->GetToken();
+    ScriptError err;
+    auto check = [&](uint32_t flags) {
+        return VerifyScript(GlobalConfig::GetConfig(), true, token, unlock, lock, flags,
+                            BaseSignatureChecker{}, &err).value();
+    };
+    BOOST_REQUIRE(check(SCRIPT_VERIFY_P2SH));
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+    BOOST_CHECK(!check(SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE));
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

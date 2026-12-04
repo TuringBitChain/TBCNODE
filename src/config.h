@@ -22,6 +22,7 @@ static_assert(sizeof(void*) >= 8, "32 bit systems are not supported");
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <orphan_txns.h>
 
@@ -84,6 +85,9 @@ public:
 
     virtual bool SetGenesisActivationHeight(int64_t genesisActivationHeightIn, std::string* err = nullptr) = 0;
     virtual uint64_t GetGenesisActivationHeight() const = 0;
+    virtual bool SetPartialHashCanonicalSizeHeight(int64_t height, std::string* err = nullptr) = 0;
+    virtual std::optional<int> GetPartialHashCanonicalSizeHeight() const = 0;
+    virtual void ResetPartialHashCanonicalSizeHeight() = 0;
 
     virtual bool SetMaxConcurrentAsyncTasksPerNode(
         int maxConcurrentAsyncTasksPerNode,
@@ -227,6 +231,9 @@ public:
 
     bool SetGenesisActivationHeight(int64_t genesisActivationHeightIn, std::string* err = nullptr) override;
     uint64_t GetGenesisActivationHeight() const override;
+    bool SetPartialHashCanonicalSizeHeight(int64_t height, std::string* err = nullptr) override;
+    std::optional<int> GetPartialHashCanonicalSizeHeight() const override;
+    void ResetPartialHashCanonicalSizeHeight() override;
 
     bool SetMaxConcurrentAsyncTasksPerNode(
         int maxConcurrentAsyncTasksPerNode,
@@ -347,6 +354,7 @@ private:
     mining::CMiningFactory::BlockAssemblerType blockAssemblerType;
 
     uint64_t genesisActivationHeight;
+    std::optional<int> mPartialHashCanonicalSizeHeightOverride;
 
     int mMaxConcurrentAsyncTasksPerNode;
 
@@ -492,6 +500,9 @@ public:
 
     bool SetGenesisActivationHeight(int64_t genesisActivationHeightIn, std::string* err = nullptr) override { genesisActivationHeight = static_cast<uint64_t>(genesisActivationHeightIn); return true; }
     uint64_t GetGenesisActivationHeight() const override { return genesisActivationHeight; }
+    bool SetPartialHashCanonicalSizeHeight(int64_t height, std::string* err = nullptr) override;
+    std::optional<int> GetPartialHashCanonicalSizeHeight() const override;
+    void ResetPartialHashCanonicalSizeHeight() override;
 
     bool SetMaxConcurrentAsyncTasksPerNode(
         int maxConcurrentAsyncTasksPerNode,
@@ -699,6 +710,7 @@ private:
     std::unique_ptr<CChainParams> chainParams;
     uint64_t dataCarrierSize { DEFAULT_DATA_CARRIER_SIZE };
     uint64_t genesisActivationHeight;
+    std::optional<int> mPartialHashCanonicalSizeHeightOverride;
     uint64_t maxTxSizePolicy{ DEFAULT_MAX_TX_SIZE_POLICY_AFTER_GENESIS };
     uint64_t minConsolidationFactor{ DEFAULT_MIN_CONSOLIDATION_FACTOR };
     uint64_t maxConsolidationInputScriptSize{DEFAULT_MAX_CONSOLIDATION_INPUT_SCRIPT_SIZE };

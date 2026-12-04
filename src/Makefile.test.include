@@ -84,6 +84,8 @@ BITCOIN_TESTS =\
   test/net_association_tests.cpp \
   test/object_stream_deserialization_tests.cpp \
   test/opcode_tests.cpp \
+  test/partial_hash_tests.cpp \
+  test/partial_hash_crossing_tests.cpp \
   test/multisig_tests.cpp \
   test/net_tests.cpp \
   test/netbase_tests.cpp \

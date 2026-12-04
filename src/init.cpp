@@ -44,6 +44,7 @@
 #include "ui_interface.h"
 #include "util.h"
 #include "utilmoneystr.h"
+#include "utilstrencodings.h"
 #include "validation.h"
 #include "validationinterface.h"
 #include "vmtouch.h"
@@ -388,6 +389,8 @@ std::string HelpMessage(HelpMessageMode mode) {
             _("Set database cache size in megabytes (%d to %d, default: %d). The value may be given in megabytes or with unit (B, KiB, MiB, GiB)."),
             nMinDbCache, nMaxDbCache, nDefaultDbCache));
     if (showDebug) {
+        strUsage += HelpMessageOpt("-partialhashcanonicalsizeheight=<n>",
+            _("Set the activation height for canonical OP_PARTIAL_HASH sizes (regtest only)."));
         strUsage += HelpMessageOpt(
             "-feefilter", strprintf("Tell other nodes to filter invs to us by "
                                     "our mempool min fee (default: %d)",
@@ -1942,6 +1945,21 @@ bool AppInitParameterInteraction(Config &config) {
     int64_t genesisActivationHeight = gArgs.GetArg("-genesisactivationheight", chainparams.GetConsensus().genesisHeight);
     if (std::string err; !config.SetGenesisActivationHeight(genesisActivationHeight, &err)) {
         return InitError(err);
+    }
+
+    if (gArgs.IsArgSet("-partialhashcanonicalsizeheight")) {
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST) {
+            return InitError(_("-partialhashcanonicalsizeheight is only allowed on regtest."));
+        }
+        const std::string raw = gArgs.GetArg("-partialhashcanonicalsizeheight", "");
+        int64_t height;
+        if (!ParseInt64(raw, &height)) {
+            return InitError(strprintf(_("Invalid -partialhashcanonicalsizeheight value '%s': expected a base-10 integer."), raw));
+        }
+        std::string err;
+        if (!config.SetPartialHashCanonicalSizeHeight(height, &err)) {
+            return InitError(err);
+        }
     }
 
     if (std::string err; !config.SetMaxStackMemoryUsage(

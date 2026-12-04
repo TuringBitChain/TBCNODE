@@ -33,6 +33,7 @@ static std::map<std::string, uint32_t> mapFlagNames = {
     {"GENESIS", SCRIPT_GENESIS},
     {"UTXO_AFTER_GENESIS", SCRIPT_UTXO_AFTER_GENESIS},
     {"ENABLE_SCHNORR_MULTISIG", SCRIPT_ENABLE_SCHNORR_MULTISIG},
+    {"CANONICAL_PARTIAL_HASH_SIZE", SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE},
 };
 
 uint32_t ParseScriptFlags(std::string strFlags) {

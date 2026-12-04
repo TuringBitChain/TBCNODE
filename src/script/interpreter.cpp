@@ -923,6 +923,10 @@ std::optional<bool> EvalScript(
                         if (vchSize.size() > sizeof(uint64_t)) {
                             return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
                         }
+                        if ((flags & SCRIPT_VERIFY_CANONICAL_PARTIAL_HASH_SIZE) &&
+                            !vchSize.empty() && vchSize.back() == 0) {
+                            return set_error(serror, SCRIPT_ERR_PARTIAL_HASH_NONCANONICAL_SIZE);
+                        }
                         uint64_t vchSizeUint64 = 0;
                         for (size_t i = 0; i < vchSize.size(); ++i) {
                             vchSizeUint64 |= static_cast<uint64_t>(vchSize.GetElement()[i]) << (8 * i);

@@ -519,6 +519,39 @@ void ShutdownScriptCheckQueues();
  */
 bool IsInitialBlockDownload();
 
+// A failed activation cleanup disables local block production until process exit.
+bool IsPartialHashCrossingFatal() noexcept;
+inline constexpr char PARTIAL_HASH_MINING_DISABLED[] =
+    "Block production disabled after canonical OP_PARTIAL_HASH crossing failure";
+
+void ResetPartialHashCrossingFatalForTesting() noexcept;
+using PartialHashFatalAbortFn = std::function<void(CValidationState&, const char*, bool)>;
+class ScopedPartialHashFatalAbortHookForTesting {
+public:
+    explicit ScopedPartialHashFatalAbortHookForTesting(PartialHashFatalAbortFn hook);
+    ~ScopedPartialHashFatalAbortHookForTesting();
+    ScopedPartialHashFatalAbortHookForTesting(const ScopedPartialHashFatalAbortHookForTesting&) = delete;
+    ScopedPartialHashFatalAbortHookForTesting& operator=(const ScopedPartialHashFatalAbortHookForTesting&) = delete;
+private:
+    PartialHashFatalAbortFn mPrevHook;
+};
+
+// Only the crossing's journal submit and informational success log use these
+// test actions. Ordinary mempool and block journal operations are unaffected.
+struct PartialHashPublicationTestActions {
+    std::function<void(mining::CJournalChangeSet&)> publish;
+    std::function<void()> successLog;
+};
+class ScopedPartialHashPublicationActionsForTesting {
+public:
+    explicit ScopedPartialHashPublicationActionsForTesting(PartialHashPublicationTestActions actions);
+    ~ScopedPartialHashPublicationActionsForTesting();
+    ScopedPartialHashPublicationActionsForTesting(const ScopedPartialHashPublicationActionsForTesting&) = delete;
+    ScopedPartialHashPublicationActionsForTesting& operator=(const ScopedPartialHashPublicationActionsForTesting&) = delete;
+private:
+    PartialHashPublicationTestActions mPrevActions;
+};
+
 /**
  * Format a string that describes several potential problems detected by the
  * core.
@@ -638,6 +671,9 @@ int GetGenesisActivationHeight(const Config& config);
 bool IsSchnorrMultisigEnabled(const Config &config, int nHeight);
 /** Check if Schnorr Multisig has activated. */
 bool IsSchnorrMultisigEnabled(const Config &config, const CBlockIndex *pindexPrev);
+
+bool IsPartialHashCanonicalSizeEnabled(const Config& config, int height);
+bool IsPartialHashCanonicalSizeEnabled(const Config& config, const CBlockIndex* pindexPrev);
 
 /**
  * A function used to produce a default value for a number of Low priority threads
