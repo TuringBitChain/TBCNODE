@@ -2622,6 +2622,7 @@ bool AppInitMain(Config &config, boost::thread_group &threadGroup,
     while (!fLoaded && !shutdownToken.IsCanceled()) {
         bool fReset = fReindex;
         std::string strLoadError;
+        BlockIndexLoadResult loadResult{BlockIndexLoadResult::Ok};
 
         uiInterface.InitMessage(_("Loading block index..."));
 
@@ -2653,7 +2654,8 @@ bool AppInitMain(Config &config, boost::thread_group &threadGroup,
                 }
                 if (shutdownToken.IsCanceled()) break;
 
-                if (!LoadBlockIndex(chainparams)) {
+                loadResult = LoadBlockIndex(chainparams);
+                if (loadResult != BlockIndexLoadResult::Ok) {
                     strLoadError = _("Error loading block database");
                     break;
                 }
@@ -2764,6 +2766,9 @@ bool AppInitMain(Config &config, boost::thread_group &threadGroup,
         } while (false);
 
         if (!fLoaded && !shutdownToken.IsCanceled()) {
+            if (loadResult == BlockIndexLoadResult::InvalidBlockFileMetadata) {
+                return InitError(_("Invalid block file metadata. Please restart with -reindex to rebuild the block database."));
+            }
             // first suggest a reindex
             if (!fReset) {
                 bool fRet = uiInterface.ThreadSafeQuestion(
